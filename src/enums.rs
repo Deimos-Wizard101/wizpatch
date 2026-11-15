@@ -13,7 +13,16 @@ impl Game {
     }
 
     pub fn host(self, country: Country) -> String {
-        format!("patch.{}.{}", country.code(), self.domain())
+        match country {
+            // US: patch.us.wizard101.com / patch.us.pirate101.com
+            Country::Us => format!("patch.us.{}", self.domain()),
+            // EU (Gameforge) lives on the .eu domain, not patch.eu.wizard101.com
+            // (which is NXDOMAIN): patch.wizard101.eu / patch.pirate101.eu.
+            Country::Eu => match self {
+                Game::Wizard101 => "patch.wizard101.eu".to_string(),
+                Game::Pirate101 => "patch.pirate101.eu".to_string(),
+            },
+        }
     }
 }
 
