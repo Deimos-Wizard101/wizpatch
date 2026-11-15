@@ -83,6 +83,9 @@ pub struct PatchStats {
     pub skipped_missing: usize,
     pub up_to_date: usize,
     pub failed: usize,
+    /// Records the CDN permanently refuses to serve (HTTP 403/404/410) — dev-only
+    /// or unreleased content listed on a *Dev revision. Not a real failure.
+    pub unavailable: usize,
 }
 
 /// Lock-free counters shared across the CRC and download stages.
@@ -92,6 +95,7 @@ struct Stats {
     up_to_date: Arc<AtomicUsize>,
     skipped_missing: Arc<AtomicUsize>,
     failed: Arc<AtomicUsize>,
+    unavailable: Arc<AtomicUsize>,
     /// Records fully processed (any outcome). Drives the progress line.
     progress: Arc<AtomicUsize>,
     /// Bytes written across both lanes, updated live per chunk.
@@ -110,6 +114,7 @@ impl Stats {
             up_to_date: Arc::new(AtomicUsize::new(0)),
             skipped_missing: Arc::new(AtomicUsize::new(0)),
             failed: Arc::new(AtomicUsize::new(0)),
+            unavailable: Arc::new(AtomicUsize::new(0)),
             progress: Arc::new(AtomicUsize::new(0)),
             bytes_total: Arc::new(AtomicU64::new(0)),
             errors_window: Arc::new(AtomicUsize::new(0)),
@@ -364,6 +369,7 @@ pub async fn patch(opts: &PatchOptions) -> Result<PatchStats, WizPatchError> {
         up_to_date: stats.up_to_date.load(Ordering::Relaxed),
         skipped_missing: stats.skipped_missing.load(Ordering::Relaxed),
         failed: stats.failed.load(Ordering::Relaxed),
+        unavailable: stats.unavailable.load(Ordering::Relaxed),
     })
 }
 
@@ -390,6 +396,18 @@ async fn perform_download(
             stats.downloaded.fetch_add(1, Ordering::Relaxed);
             if verbose {
                 println!("[{n:>5}/{total:>5}] {} ({} bytes)", job.name, bytes);
+            }
+        }
+        // Content the CDN permanently refuses (dev-only/unreleased on a *Dev
+        // revision) is expected-missing, not a download failure: count it apart so
+        // it doesn't fail the exit code, and report it as UNAVAILABLE not FAILED.
+        Err(WizPatchError::Unavailable(code)) => {
+            stats.unavailable.fetch_add(1, Ordering::Relaxed);
+            if verbose {
+                eprintln!(
+                    "\r\x1b[2K[{n:>5}/{total:>5}] {} UNAVAILABLE (HTTP {code})",
+                    job.name
+                );
             }
         }
         Err(e) => {

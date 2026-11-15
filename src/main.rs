@@ -247,13 +247,21 @@ async fn run(args: Vec<String>) -> Result<(), WizPatchError> {
     match mode {
         Mode::Search => {} // run_search already printed everything
         _ => println!(
-            "\nDone. {} downloaded, {} up-to-date, {} skipped (missing), {} failed (of {} records).",
+            "\nDone. {} downloaded, {} up-to-date, {} skipped (missing), \
+             {} unavailable, {} failed (of {} records).",
             stats.downloaded,
             stats.up_to_date,
             stats.skipped_missing,
+            stats.unavailable,
             stats.failed,
             stats.total
         ),
+    }
+    // Real download failures (CDN flaked, truncated, local I/O) are an error exit
+    // so scripts can detect an incomplete patch. "Unavailable" records (dev-only
+    // content the CDN won't serve) are expected and do NOT fail the run.
+    if stats.failed > 0 {
+        process::exit(2);
     }
     Ok(())
 }
