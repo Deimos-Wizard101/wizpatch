@@ -8,6 +8,12 @@ pub enum WizPatchError {
     #[error("HTTP error: {0}")]
     Http(String),
 
+    /// A permanent "not served" status (403/404/410): the manifest lists a file
+    /// the CDN won't serve (dev-only/unreleased content on a *Dev revision). Not
+    /// a real download failure — distinguished so it doesn't trip the exit code.
+    #[error("content unavailable: HTTP {0}")]
+    Unavailable(u16),
+
     #[error("Patch server returned malformed data: {0}")]
     Protocol(String),
 

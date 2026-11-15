@@ -136,23 +136,25 @@ fn is_retryable_status(code: u16) -> bool {
     code == 408 || code == 429 || (500..600).contains(&code)
 }
 
-/// Streams an HTTP GET directly into a file on disk in fixed-size chunks.
-/// Constant memory regardless of file size. Creates parent directories.
+/// Max bytes fetched per bounded `Range` request for large files. KI's Akamai
+/// edge reliably serves small bounded ranges but drops the connection mid-body on
+/// open-ended (`bytes=N-`) transfers of the biggest objects (e.g. the ~1.3 GB
+/// Music wad) — the stall that also freezes the stock patcher. Fetching large
+/// files as a sequence of bounded chunks sidesteps that, and makes each chunk
+/// independently retryable and resumable across runs.
+const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Streams an HTTP GET directly into a file on disk. Constant memory regardless
+/// of file size; creates parent directories. Permanent HTTP errors (403/404/410)
+/// surface as [`WizPatchError::Unavailable`] rather than a retryable failure.
 ///
-/// KI's CDN frequently cuts off long-running transfers mid-body (the largest
-/// `.wad`s fail with "response body closed before all bytes were read"). To
-/// survive that, a truncated or dropped transfer is retried with a
-/// `Range: bytes=<written>-` header so we resume from the partial file instead
-/// of refetching the whole thing. Permanent HTTP errors (e.g. 404) are not
-/// retried.
+/// Files larger than [`CHUNK_SIZE`] are fetched as a sequence of bounded byte
+/// ranges (see [`download_chunked`]) to survive the CDN's mid-body drops and to
+/// resume across runs; smaller files take the single-stream path unchanged.
 ///
-/// If `expected_size` is given, a transfer that ends cleanly but short of that
-/// many bytes is treated as a failed attempt (and retried), so a truncated
-/// CDN object can never be mistaken for a complete file.
-///
-/// If `progress` is provided, each chunk's byte count is added to it as it's
-/// written, so a sampler can observe live throughput rather than waiting for
-/// the whole file to land.
+/// `expected_size`, when known, guards against a truncated object being mistaken
+/// for a complete file. `progress`, when given, is incremented per chunk so a
+/// sampler can observe live throughput.
 pub async fn download_to_file(
     agent: &ureq::Agent,
     url: &str,
@@ -160,112 +162,230 @@ pub async fn download_to_file(
     expected_size: Option<u64>,
     progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<u64, WizPatchError> {
-    use std::io::{Read, Write};
-    use std::sync::atomic::Ordering;
-
     let agent = agent.clone();
     let url = url.to_string();
     unblock(move || -> Result<u64, WizPatchError> {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-
-        // Bytes already on disk and counted in `progress`. Carried across
-        // attempts so a resume picks up where the last one was cut off.
-        let mut written: u64 = 0;
-        let mut last_err: Option<WizPatchError> = None;
-
-        for attempt in 0..DOWNLOAD_ATTEMPTS {
-            if attempt > 0 {
-                // Linear backoff; these stalls are server-side, so a short
-                // pause before resuming is plenty.
-                std::thread::sleep(Duration::from_millis(300 * attempt as u64));
+        // Only large files need the bounded-chunk path; everything else keeps the
+        // original single-stream behavior unchanged.
+        match expected_size {
+            Some(exp) if exp > CHUNK_SIZE => {
+                download_chunked(&agent, &url, &dest, exp, progress.as_ref())
             }
+            _ => download_streaming(&agent, &url, &dest, expected_size, progress.as_ref()),
+        }
+    })
+    .await
+}
 
-            let mut req = agent.get(&url);
+/// Original single-stream download with in-run resume. Used for small/unknown-size
+/// files, and as the fallback when a server ignores our `Range` on a large file.
+fn download_streaming(
+    agent: &ureq::Agent,
+    url: &str,
+    dest: &std::path::Path,
+    expected_size: Option<u64>,
+    progress: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<u64, WizPatchError> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    // Bytes already on disk and counted in `progress`. Carried across attempts so
+    // a resume picks up where the last one was cut off.
+    let mut written: u64 = 0;
+    let mut last_err: Option<WizPatchError> = None;
+
+    for attempt in 0..DOWNLOAD_ATTEMPTS {
+        if attempt > 0 {
+            // Linear backoff; these stalls are server-side, so a short pause
+            // before resuming is plenty.
+            std::thread::sleep(Duration::from_millis(300 * attempt as u64));
+        }
+
+        let mut req = agent.get(url);
+        if written > 0 {
+            req = req.set("Range", &format!("bytes={written}-"));
+        }
+
+        let resp = match req.call() {
+            Ok(r) => r,
+            // We already hold every byte the server has.
+            Err(ureq::Error::Status(416, _)) => return Ok(written),
+            // Permanent failure (404/403/…): not a transient download error.
+            Err(ureq::Error::Status(code, _)) if !is_retryable_status(code) => {
+                return Err(WizPatchError::Unavailable(code));
+            }
+            Err(e) => {
+                last_err = Some(WizPatchError::Http(e.to_string()));
+                continue;
+            }
+        };
+
+        // A resume is only valid if the server honored the range with a 206. If
+        // it answered 200 it's resending from the top, so discard the partial
+        // file (and its already-counted bytes) and restart.
+        let resuming = written > 0 && resp.status() == 206;
+        let mut file = if resuming {
+            std::fs::OpenOptions::new().append(true).open(dest)?
+        } else {
             if written > 0 {
-                req = req.set("Range", &format!("bytes={written}-"));
+                if let Some(p) = progress {
+                    p.fetch_sub(written, Ordering::Relaxed);
+                }
+                written = 0;
             }
+            std::fs::File::create(dest)?
+        };
 
-            let resp = match req.call() {
-                Ok(r) => r,
-                // We already hold every byte the server has.
-                Err(ureq::Error::Status(416, _)) => return Ok(written),
-                // Permanent failure (404/403/…): don't waste retries on it.
-                Err(ureq::Error::Status(code, _)) if !is_retryable_status(code) => {
-                    return Err(WizPatchError::Http(format!("HTTP {code}")));
+        let mut reader = resp.into_reader();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut stream_err: Option<std::io::Error> = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // A local write failure is not the server's fault and won't be
+                    // cured by retrying — fail hard.
+                    file.write_all(&buf[..n])?;
+                    written += n as u64;
+                    if let Some(p) = progress {
+                        p.fetch_add(n as u64, Ordering::Relaxed);
+                    }
                 }
                 Err(e) => {
-                    last_err = Some(WizPatchError::Http(e.to_string()));
-                    continue;
+                    stream_err = Some(e);
+                    break;
                 }
-            };
+            }
+        }
 
-            // A resume is only valid if the server honored the range with a
-            // 206. If it answered 200 it's resending from the top, so discard
-            // the partial file (and its already-counted bytes) and restart.
-            let resuming = written > 0 && resp.status() == 206;
-            let mut file = if resuming {
-                std::fs::OpenOptions::new().append(true).open(&dest)?
-            } else {
-                if written > 0 {
-                    if let Some(p) = &progress {
-                        p.fetch_sub(written, Ordering::Relaxed);
-                    }
-                    written = 0;
+        if let Some(e) = stream_err {
+            // Truncated mid-body. Keep what landed and resume next attempt.
+            let _ = file.flush();
+            last_err = Some(WizPatchError::Io(e));
+            continue;
+        }
+
+        // The body ended without a transport error. If it stopped short of the
+        // manifest size, don't accept the partial file — resume on the next try.
+        if let Some(exp) = expected_size {
+            if written < exp {
+                let _ = file.flush();
+                last_err = Some(WizPatchError::Http(format!(
+                    "short download: {written} of {exp} bytes"
+                )));
+                continue;
+            }
+        }
+
+        file.flush()?;
+        return Ok(written);
+    }
+
+    Err(last_err.unwrap_or_else(|| WizPatchError::Http("download failed after retries".into())))
+}
+
+/// Bounded-chunk download for large files, resumable across runs. Requests the
+/// file as a sequence of `CHUNK_SIZE` byte ranges (`bytes=start-end`) — which the
+/// CDN serves reliably — instead of one long transfer it tends to drop. Resumes
+/// from whatever valid prefix is already on disk, so an interrupted run (or a
+/// previously frozen patcher) continues rather than restarting from zero.
+fn download_chunked(
+    agent: &ureq::Agent,
+    url: &str,
+    dest: &std::path::Path,
+    expected: u64,
+    progress: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<u64, WizPatchError> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    // Cross-run resume: pick up from the on-disk partial if it's a strict prefix
+    // (smaller than the manifest size); otherwise start clean.
+    let mut written: u64 = match std::fs::metadata(dest) {
+        Ok(m) if m.len() < expected => m.len(),
+        _ => 0,
+    };
+    let mut file = if written > 0 {
+        std::fs::OpenOptions::new().append(true).open(dest)?
+    } else {
+        std::fs::File::create(dest)?
+    };
+    if written > 0 {
+        if let Some(p) = progress {
+            p.fetch_add(written, Ordering::Relaxed);
+        }
+    }
+
+    // Each loop fetches one bounded chunk starting at `written`. Any progress
+    // resets the stall counter; no progress for DOWNLOAD_ATTEMPTS straight gives
+    // up. A partial chunk read just advances `written` so the next iteration
+    // recomputes the range and resumes.
+    let mut stall: u32 = 0;
+    while written < expected {
+        let end = (written + CHUNK_SIZE - 1).min(expected - 1);
+        let before = written;
+
+        let resp = match agent
+            .get(url)
+            .set("Range", &format!("bytes={written}-{end}"))
+            .call()
+        {
+            Ok(r) => Some(r),
+            // Past the end already (shouldn't happen under `written < expected`).
+            Err(ureq::Error::Status(416, _)) => None,
+            Err(ureq::Error::Status(code, _)) if !is_retryable_status(code) => {
+                return Err(WizPatchError::Unavailable(code));
+            }
+            Err(_) => None,
+        };
+
+        if let Some(resp) = resp {
+            // If the server ignored the Range and answered 200, it's streaming the
+            // whole object from byte 0 — fall back to the single-stream path.
+            if resp.status() == 200 && written > 0 {
+                drop(file);
+                if let Some(p) = progress {
+                    p.fetch_sub(written, Ordering::Relaxed);
                 }
-                std::fs::File::create(&dest)?
-            };
+                return download_streaming(agent, url, dest, Some(expected), progress);
+            }
 
             let mut reader = resp.into_reader();
             let mut buf = vec![0u8; 64 * 1024];
-            let mut stream_err: Option<std::io::Error> = None;
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        // A local write failure is not the server's fault and
-                        // won't be cured by retrying — fail hard.
                         file.write_all(&buf[..n])?;
                         written += n as u64;
-                        if let Some(p) = &progress {
+                        if let Some(p) = progress {
                             p.fetch_add(n as u64, Ordering::Relaxed);
                         }
                     }
-                    Err(e) => {
-                        stream_err = Some(e);
-                        break;
-                    }
+                    // Truncated mid-chunk: keep what landed; the next iteration
+                    // recomputes the range from the new `written` and resumes.
+                    Err(_) => break,
                 }
             }
-
-            if let Some(e) = stream_err {
-                // Truncated mid-body. Keep what landed and resume next attempt.
-                let _ = file.flush();
-                last_err = Some(WizPatchError::Io(e));
-                continue;
-            }
-
-            // The body ended without a transport error. If it stopped short of
-            // the manifest size (e.g. an edge object served with chunked
-            // encoding and no Content-Length to trip ureq's own check), don't
-            // accept the partial file — resume on the next attempt.
-            if let Some(exp) = expected_size {
-                if written < exp {
-                    let _ = file.flush();
-                    last_err = Some(WizPatchError::Http(format!(
-                        "short download: {written} of {exp} bytes"
-                    )));
-                    continue;
-                }
-            }
-
-            file.flush()?;
-            return Ok(written);
+            let _ = file.flush();
         }
 
-        Err(last_err
-            .unwrap_or_else(|| WizPatchError::Http("download failed after retries".into())))
-    })
-    .await
+        if written > before {
+            stall = 0;
+        } else {
+            stall += 1;
+            if stall >= DOWNLOAD_ATTEMPTS {
+                return Err(WizPatchError::Http(format!(
+                    "stalled at {written} of {expected} bytes after {stall} attempts"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(300 * stall as u64));
+        }
+    }
+
+    file.flush()?;
+    Ok(written)
 }
